@@ -1,15 +1,32 @@
 name: Build from zip
 
-# Репозиторий содержит только NekoBoard.zip и этот файл.
-# Workflow сам распаковывает архив, собирает подписанный APK и (по желанию) выкладывает релиз.
+# Actions -> Build from zip -> Run workflow.
+# В репозитории лежит NekoBoard.zip (в корне). Версию выбираете в списке или вписываете свою.
+# Галочка «Опубликовать релиз» создаёт GitHub Release v<версия> с APK (его берёт NekoStore).
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Тег релиза (например v1.0.0). Пусто — только собрать APK"
+      zip:
+        description: "Имя zip-файла в репозитории"
+        required: true
+        type: string
+        default: "NekoBoard.zip"
+      version:
+        description: "Версия приложения (выберите из списка)"
+        required: true
+        type: choice
+        default: "2.0.0"
+        options: ["2.0.0", "2.0.1", "2.0.2", "2.1.0", "2.2.0", "2.5.0", "3.0.0"]
+      custom_version:
+        description: "Своя версия, если нужной нет в списке (например 2.3.4). Пусто — берётся выбранная выше"
         required: false
         type: string
+      publish:
+        description: "Опубликовать релиз с APK"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,40 +38,37 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Unpack NekoBoard.zip
+      - name: Распаковать zip
         run: |
-          unzip -q NekoBoard.zip
-          ls NekoBoard
-          chmod +x NekoBoard/gradlew
+          ZIP="${{ inputs.zip }}"
+          test -f "$ZIP" || { echo "::error::В репозитории нет файла $ZIP"; exit 1; }
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+          GW="$(find _src -maxdepth 3 -name gradlew | head -n 1)"
+          test -n "$GW" || { echo "::error::В архиве не найден gradlew"; exit 1; }
+          ROOT="$(dirname "$GW")"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          chmod +x "$ROOT/gradlew"
+          mkdir -p .github/actions
+          cp -r "$ROOT/.github/actions/android-setup" .github/actions/
+          echo "Проект: $ROOT"
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+      - name: Android setup
+        uses: ./.github/actions/android-setup
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Set up Android NDK
+      - name: Версия из выбора в workflow
+        id: ver
         run: |
-          SDKM=$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
-          if [ -z "$SDKM" ]; then
-            echo "::error::sdkmanager не найден"; ls "$ANDROID_HOME" "$ANDROID_HOME/cmdline-tools" || true; exit 1
-          fi
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "ndk;28.2.13676358"
-
-      - name: Download rounded font (Nunito, OFL)
-        working-directory: NekoBoard
-        run: |
-          mkdir -p app/src/main/assets/fonts
-          curl -fsSL --retry 3 -o app/src/main/assets/fonts/rounded.ttf \
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/nunito/Nunito%5Bwght%5D.ttf" \
-            || { echo "::warning::Font download failed"; rm -f app/src/main/assets/fonts/rounded.ttf; }
+          VERSION="${{ inputs.custom_version }}"
+          [ -z "$VERSION" ] && VERSION="${{ inputs.version }}"
+          VERSION="${VERSION#v}"
+          [ -z "$VERSION" ] && VERSION="2.0.0"
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::Неверная версия: $VERSION (нужен вид 2.0.0)"; exit 1; }
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Собираем NekoBoard $VERSION"
 
       - name: Signing config (from secrets)
-        working-directory: NekoBoard
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -68,34 +82,34 @@ jobs:
               echo "RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
               echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
               echo "RELEASE_KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-            } >> local.properties
+            } >> "$ROOT/local.properties"
+            echo "Подпись: свой ключ из секретов"
           else
-            echo "::warning::Секреты подписи не заданы — APK будет подписан debug-ключом"
+            echo "::warning::Секреты подписи не заданы — APK будет подписан debug-ключом, обновление поверх установленного может не встать"
           fi
 
       - name: Build release APK
-        working-directory: NekoBoard
-        run: ./gradlew assembleRelease --stacktrace
+        working-directory: ${{ env.ROOT }}
+        run: ./gradlew assembleRelease -PappVersion="$APP_VERSION" --stacktrace
 
-      - name: Show signature
+      - name: Переименовать APK
         run: |
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          for f in NekoBoard/app/build/outputs/apk/release/*.apk; do
-            "$APKSIGNER" verify --print-certs "$f" | head -5
-          done
+          mkdir -p dist
+          APK="$(ls "$ROOT"/app/build/outputs/apk/release/*.apk | head -n 1)"
+          cp "$APK" "dist/NekoBoard-v${APP_VERSION}.apk"
+          ls -la dist
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: NekoBoard-release-apk
-          path: NekoBoard/app/build/outputs/apk/release/*.apk
+          name: NekoBoard-${{ steps.ver.outputs.version }}-apk
+          path: dist/*.apk
           if-no-files-found: error
 
       - name: Create GitHub Release
-        if: ${{ inputs.tag != '' }}
+        if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp NekoBoard/app/build/outputs/apk/release/*.apk "NekoBoard-${{ inputs.tag }}.apk"
-          gh release create "${{ inputs.tag }}" "NekoBoard-${{ inputs.tag }}.apk" \
-            --repo "$GITHUB_REPOSITORY" --title "NekoBoard ${{ inputs.tag }}" --generate-notes
+          gh release create "v${APP_VERSION}" "dist/NekoBoard-v${APP_VERSION}.apk" \
+            --repo "$GITHUB_REPOSITORY" --title "NekoBoard v${APP_VERSION}" --generate-notes 

@@ -2,8 +2,8 @@ name: Build NekoBoard
 
 # Единственный файл для сборки: положите его в .github/workflows/build.yml.
 # Запуск: Actions -> Build NekoBoard -> Run workflow.
-#  - если в корне репозитория лежит NekoBoard.zip, собирается он (распаковывается сам);
-#  - иначе собирается проект, лежащий в репозитории (должен быть gradlew в корне).
+#  - если в корне репозитория лежит NekoBoard.zip (или его части NekoBoard.zip.part00, .part01 …), собирается он;
+#  - иначе собирается распакованный проект из репозитория (gradlew в корне или в подпапке, например NekoBoard/).
 # Версию выбираете в списке или вписываете свою. Галочка «Опубликовать релиз» создаёт Release v<версия> с APK.
 
 on:
@@ -14,7 +14,7 @@ on:
         required: true
         type: choice
         default: "2.0.0"
-        options: ["2.0.0", "2.0.1"]
+        options: ["2.0.0", "2.0.1", "2.0.2"]
       custom_version:
         description: "Своя версия, если нужной нет в списке (например 2.3.4). Пусто — берётся выбранная выше"
         required: false
@@ -43,6 +43,11 @@ jobs:
       - name: Найти проект
         run: |
           ZIP="${{ inputs.zip }}"
+          # архив можно загрузить кусками (NekoBoard.zip.part00, .part01, ...) — склеиваем
+          if [ -n "$ZIP" ] && [ ! -f "$ZIP" ] && ls "$ZIP".part* >/dev/null 2>&1; then
+            cat "$ZIP".part* > "$ZIP"
+            echo "Архив собран из частей: $(ls "$ZIP".part* | tr '\n' ' ')"
+          fi
           if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
             rm -rf _src && mkdir _src
             unzip -q "$ZIP" -d _src
@@ -50,11 +55,11 @@ jobs:
             test -n "$GW" || { echo "::error::В архиве не найден gradlew"; exit 1; }
             ROOT="$(dirname "$GW")"
             echo "Проект из архива: $ZIP"
-          elif [ -f gradlew ]; then
-            ROOT="."
-            echo "Проект из репозитория"
+          elif GW="$(find . -maxdepth 3 -name gradlew -not -path './_src/*' | head -n 1)" && [ -n "$GW" ]; then
+            ROOT="$(dirname "$GW")"
+            echo "Проект из репозитория: $ROOT"
           else
-            echo "::error::Не найден ни архив '$ZIP', ни gradlew в корне репозитория"; exit 1
+            echo "::error::Не найден ни архив '$ZIP', ни проект с gradlew в репозитории"; exit 1
           fi
           chmod +x "$ROOT/gradlew"
           echo "ROOT=$ROOT" >> "$GITHUB_ENV"

@@ -1,27 +1,29 @@
-name: Build from zip
+name: Build NekoBoard
 
-# Actions -> Build from zip -> Run workflow.
-# В репозитории лежит NekoBoard.zip (в корне). Версию выбираете в списке или вписываете свою.
-# Галочка «Опубликовать релиз» создаёт GitHub Release v<версия> с APK (его берёт NekoStore).
+# Единственный файл для сборки: положите его в .github/workflows/build.yml.
+# Запуск: Actions -> Build NekoBoard -> Run workflow.
+#  - если в корне репозитория лежит NekoBoard.zip, собирается он (распаковывается сам);
+#  - иначе собирается проект, лежащий в репозитории (должен быть gradlew в корне).
+# Версию выбираете в списке или вписываете свою. Галочка «Опубликовать релиз» создаёт Release v<версия> с APK.
 
 on:
   workflow_dispatch:
     inputs:
-      zip:
-        description: "Имя zip-файла в репозитории"
-        required: true
-        type: string
-        default: "NekoBoard.zip"
       version:
         description: "Версия приложения (выберите из списка)"
         required: true
         type: choice
         default: "2.0.0"
-        options: ["2.0.0", "2.0.1", "2.0.2", "2.1.0", "2.2.0", "2.5.0", "3.0.0"]
+        options: ["2.0.0", "2.0.1"]
       custom_version:
         description: "Своя версия, если нужной нет в списке (например 2.3.4). Пусто — берётся выбранная выше"
         required: false
         type: string
+      zip:
+        description: "Имя zip-файла с проектом (если файла нет, собирается проект из репозитория)"
+        required: false
+        type: string
+        default: "NekoBoard.zip"
       publish:
         description: "Опубликовать релиз с APK"
         required: false
@@ -38,23 +40,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Распаковать zip
+      - name: Найти проект
         run: |
           ZIP="${{ inputs.zip }}"
-          test -f "$ZIP" || { echo "::error::В репозитории нет файла $ZIP"; exit 1; }
-          rm -rf _src && mkdir _src
-          unzip -q "$ZIP" -d _src
-          GW="$(find _src -maxdepth 3 -name gradlew | head -n 1)"
-          test -n "$GW" || { echo "::error::В архиве не найден gradlew"; exit 1; }
-          ROOT="$(dirname "$GW")"
-          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+            rm -rf _src && mkdir _src
+            unzip -q "$ZIP" -d _src
+            GW="$(find _src -maxdepth 3 -name gradlew | head -n 1)"
+            test -n "$GW" || { echo "::error::В архиве не найден gradlew"; exit 1; }
+            ROOT="$(dirname "$GW")"
+            echo "Проект из архива: $ZIP"
+          elif [ -f gradlew ]; then
+            ROOT="."
+            echo "Проект из репозитория"
+          else
+            echo "::error::Не найден ни архив '$ZIP', ни gradlew в корне репозитория"; exit 1
+          fi
           chmod +x "$ROOT/gradlew"
-          mkdir -p .github/actions
-          cp -r "$ROOT/.github/actions/android-setup" .github/actions/
-          echo "Проект: $ROOT"
-
-      - name: Android setup
-        uses: ./.github/actions/android-setup
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
 
       - name: Версия из выбора в workflow
         id: ver
@@ -68,7 +71,55 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Собираем NekoBoard $VERSION"
 
-      - name: Signing config (from secrets)
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] && [ -n "$SDK_ROOT" ]; then
+            if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+              SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            elif [ -d "$SDK_ROOT/cmdline-tools" ]; then
+              SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
+            fi
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            SDK_ROOT="${SDK_ROOT:-$HOME/android-sdk}"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL -o /tmp/cmdtools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            rm -rf /tmp/cmdtools-extract
+            unzip -q -o /tmp/cmdtools.zip -d /tmp/cmdtools-extract
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/cmdtools-extract/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdtools.zip /tmp/cmdtools-extract
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          SDK_ARGS=()
+          if [ -n "$SDK_ROOT" ]; then
+            SDK_ARGS+=(--sdk_root="$SDK_ROOT")
+          fi
+          yes | "$SDKMANAGER" "${SDK_ARGS[@]}" --licenses > /dev/null || true
+          "$SDKMANAGER" "${SDK_ARGS[@]}" "platform-tools" "ndk;28.2.13676358"
+
+      - name: Скачать шрифт Nunito (OFL)
+        working-directory: ${{ env.ROOT }}
+        run: |
+          mkdir -p app/src/main/assets/fonts
+          curl -fsSL --retry 3 -o app/src/main/assets/fonts/rounded.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/nunito/Nunito%5Bwght%5D.ttf" \
+            || { echo "::warning::Шрифт не скачался, будет системный"; rm -f app/src/main/assets/fonts/rounded.ttf; }
+
+      - name: Подпись (из секретов)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
